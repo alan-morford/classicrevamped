@@ -142,10 +142,6 @@ static int set_up_folders(void)
     // says "Home directory ... not ours." and Palm OS has no sound. Give it
     // a home of its own, and the server the jail mounts.
     setenv("HOME", host.run, 1);
-    char flag[PATH_MAX + 32];
-    snprintf(flag, sizeof(flag), "%s/.sound-log", host.data);
-    if (access(flag, F_OK) == 0)
-        setenv("CLASSIC_SOUND_LOG", "1", 1);
     if (!getenv("PULSE_SERVER"))
         setenv("PULSE_SERVER", "unix:/var/run/pulse/native", 1);
 

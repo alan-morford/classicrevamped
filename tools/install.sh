@@ -13,15 +13,18 @@ for i in $(seq 10); do pidof classic >/dev/null || exit 0; sleep 1; done
 echo "classic did not stop: killing it"; kill -KILL $(pidof classic)
 EOS
 "$here/novacom.sh" put file:///media/internal/.classic-install.ipk < "$ipk"
-# luna-send's output only arrives once it has ended, so it writes to a file
+# luna-send's output only arrives once it has ended, so it writes to a file;
+# it stays subscribed after the last reply, so it is stopped once that comes
 "$here/novacom.sh" run file:///bin/sh <<'EOS' | tr -d '\r'
 rm -f /tmp/classic-install.log
-(luna-send -n 8 -f palm://com.palm.appinstaller/installNoVerify \
-  '{"subscribe":true,"target":"/media/internal/.classic-install.ipk"}' > /tmp/classic-install.log 2>&1 &)
+luna-send -n 8 -f palm://com.palm.appinstaller/installNoVerify \
+  '{"subscribe":true,"target":"/media/internal/.classic-install.ipk"}' > /tmp/classic-install.log 2>&1 &
+installer=$!
 for i in $(seq 60); do
     sleep 1
     grep -q -E '"status": "(SUCCESS|FAILED[^"]*)"' /tmp/classic-install.log && break
 done
+kill $installer 2>/dev/null
 grep -o '"status": "[A-Z_]*"' /tmp/classic-install.log | tail -1
 rm -f /media/internal/.classic-install.ipk
 EOS
