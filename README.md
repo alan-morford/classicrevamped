@@ -56,5 +56,6 @@ make test       # the scaler, on the build machine
 
 `tools/novacom.sh` uses the Windows `novacom.exe` from WSL, since WSL has no USB.
 
-The launcher icon, `assets/icon.png`, is drawn by `tools/make-icon.py`
+The launcher icon, `assets/icon.png`, is drawn by `tools/make-icon.py` around
+Classic's own icon from the classic-engine checkout
 (`python3 tools/make-icon.py assets/icon.png 64`; it needs Pillow).
