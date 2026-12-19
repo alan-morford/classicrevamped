@@ -71,6 +71,7 @@ def draw(size_out, screen_png):
     mask = Image.new("L", button.size, 0)
     ImageDraw.Draw(mask).ellipse([0, 0, button.size[0] - 1, button.size[1] - 1], fill=255)
     img.paste(button, (u(cx - 5.2), u(cy - 5.2)), mask)
+    d.ellipse(box(cx - 1.6, cy - 1.6, cx + 1.6, cy + 1.6), fill=(255, 255, 255, 255))   # its dot
 
     return img.resize((size_out, size_out), Image.LANCZOS)
 
