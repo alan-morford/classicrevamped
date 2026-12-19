@@ -369,6 +369,36 @@ EXPORT void pa_stream_set_write_callback(void *s, pa_write_cb cb, void *userdata
     real(s, cb, userdata);
 }
 
+// ---------------------------------------------------------------- keys
+
+// The engine reports the 5-way's left, right and centre in bits of the
+// phones' own; games that poll KeyCurrentState() for the Palm OS 5
+// navigator's bits (SEGA's, among others) never saw them pressed. Report
+// both.
+#define KEY_PHONE_LEFT   0x00040000u
+#define KEY_PHONE_RIGHT  0x00080000u
+#define KEY_PHONE_CENTRE 0x00100000u
+#define KEY_NAV_LEFT     0x01000000u
+#define KEY_NAV_RIGHT    0x02000000u
+#define KEY_NAV_SELECT   0x04000000u
+
+EXPORT uint32_t HALKeyGetState(void);
+EXPORT uint32_t HALKeyGetState(void)
+{
+    typedef uint32_t (*fn)(void);
+    static fn real;
+    if (!real)
+        real = (fn)dlsym(RTLD_NEXT, "HALKeyGetState");
+    uint32_t k = real ? real() : 0;
+    if (k & KEY_PHONE_LEFT)
+        k |= KEY_NAV_LEFT;
+    if (k & KEY_PHONE_RIGHT)
+        k |= KEY_NAV_RIGHT;
+    if (k & KEY_PHONE_CENTRE)
+        k |= KEY_NAV_SELECT;
+    return k;
+}
+
 // ---------------------------------------------------------------- Luna
 
 // LSError as webOS's luna-service2 laid it out; only ever handed back here.
