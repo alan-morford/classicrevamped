@@ -45,6 +45,7 @@
 #include <sys/vfs.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <time.h>
 #include <utime.h>
 
 #define EXPORT __attribute__((visibility("default")))
@@ -317,6 +318,175 @@ EXPORT void *shmat(int id, const void *addr, int flags)
     return real_shmat(id, addr, flags);
 }
 
+// ---------------------------------------------------------------- sound
+
+// The engine plays through PulseAudio itself and names no sink, so its
+// stream goes to the default: on webOS 3.x the hardware's own (pcm_output),
+// where audiod holds streams at 0%. Apps play into one of audiod's virtual
+// sinks instead, which it routes to the speaker at the owner's volume.
+#define PATH_MAX_SINK 1024
+struct pa_cvolume_ { uint8_t channels; uint32_t values[32]; };
+EXPORT int pa_stream_connect_playback(void *s, const char *dev, const void *attr, int flags,
+                                      const struct pa_cvolume_ *volume, void *sync);
+EXPORT int pa_stream_connect_playback(void *s, const char *dev, const void *attr, int flags,
+                                      const struct pa_cvolume_ *volume, void *sync)
+{
+    typedef int (*fn)(void *, const char *, const void *, int, const struct pa_cvolume_ *, void *);
+    static fn real;
+    if (!real)
+        real = (fn)dlsym(RTLD_NEXT, "pa_stream_connect_playback");
+    if (!real)
+        return -1;
+    const char *sink = getenv("CLASSIC_SINK");
+    char chosen[64];
+    // a sink named in the storage's .sink (for trying them) wins
+    if (eng.active) {
+        char p[PATH_MAX_SINK];
+        snprintf(p, sizeof(p), "%s/.sink", eng.dirs.data);
+        FILE *f = fopen(p, "r");
+        if (f) {
+            if (fgets(chosen, sizeof(chosen), f)) {
+                chosen[strcspn(chosen, "\r\n ")] = '\0';
+                if (*chosen)
+                    sink = chosen;
+            }
+            fclose(f);
+        }
+    }
+    if (!sink || !*sink)
+        sink = "pdefaultapp";
+    fprintf(stderr, "classic: sound stream: sink %s -> %s, flags %#x, volume %s%u\n",
+            dev ? dev : "(default)", eng.active ? sink : "-", flags,
+            volume ? "" : "(none) ", volume && volume->channels ? volume->values[0] : 0);
+    return real(s, eng.active ? sink : dev, attr, flags, volume, sync);
+}
+
+// What the engine does with its stream, in the log: corked or playing, and
+// how much it writes (once a second at most).
+EXPORT void *pa_stream_cork(void *s, int b, void *cb, void *userdata);
+EXPORT void *pa_stream_cork(void *s, int b, void *cb, void *userdata)
+{
+    typedef void *(*fn)(void *, int, void *, void *);
+    static fn real;
+    if (!real)
+        real = (fn)dlsym(RTLD_NEXT, "pa_stream_cork");
+    if (eng.active && getenv("CLASSIC_SOUND_LOG"))
+        fprintf(stderr, "classic: sound %s\n", b ? "corked" : "playing");
+    return real ? real(s, b, cb, userdata) : NULL;
+}
+
+EXPORT int pa_stream_write(void *s, const void *data, size_t n, void (*free_cb)(void *),
+                           int64_t offset, int seek);
+EXPORT int pa_stream_write(void *s, const void *data, size_t n, void (*free_cb)(void *),
+                           int64_t offset, int seek)
+{
+    typedef int (*fn)(void *, const void *, size_t, void (*)(void *), int64_t, int);
+    static fn real;
+    static size_t bytes, loud;
+    static time_t at;
+    if (!real)
+        real = (fn)dlsym(RTLD_NEXT, "pa_stream_write");
+    if (eng.active && getenv("CLASSIC_SOUND_LOG")) {
+        bytes += n;
+        const int16_t *v = data;
+        for (size_t i = 0; v && i < n / 2; i++)
+            if (v[i] > 64 || v[i] < -64)
+                loud++;
+        if (time(NULL) != at) {
+            fprintf(stderr, "classic: sound wrote %zu bytes, %zu samples not silent\n", bytes, loud);
+            bytes = loud = 0;
+            at = time(NULL);
+        }
+    }
+    return real ? real(s, data, n, free_cb, offset, seek) : -1;
+}
+
+// Palm OS asks its hardware layer for the device's state here. Logged, each
+// attribute once, while finding out what keeps a game silent.
+EXPORT int HALAttrGet(uint32_t attr, uint32_t param, void *value);
+EXPORT int HALAttrGet(uint32_t attr, uint32_t param, void *value)
+{
+    typedef int (*fn)(uint32_t, uint32_t, void *);
+    static fn real;
+    static uint8_t seen[256];
+    if (!real)
+        real = (fn)dlsym(RTLD_NEXT, "HALAttrGet");
+    const int r = real ? real(attr, param, value) : -1;
+    if (eng.active && getenv("CLASSIC_SOUND_LOG") && attr < 256 && !seen[attr]) {
+        seen[attr] = 1;
+        fprintf(stderr, "classic: HALAttrGet(%u, %u) = %d, value %#x\n", attr, param, r,
+                value ? *(uint32_t *)value : 0);
+    }
+    return r;
+}
+
+EXPORT uint32_t HALKeyGetState(void);
+EXPORT uint32_t HALKeyGetState(void)
+{
+    typedef uint32_t (*fn)(void);
+    static fn real;
+    static uint32_t last = 0xdeadbeef;
+    if (!real)
+        real = (fn)dlsym(RTLD_NEXT, "HALKeyGetState");
+    const uint32_t k = real ? real() : 0;
+    if (eng.active && getenv("CLASSIC_SOUND_LOG") && k != last) {
+        last = k;
+        fprintf(stderr, "classic: HALKeyGetState() = %#x\n", k);
+    }
+    return k;
+}
+
+// The Sound Manager's calls into the hardware layer, logged (first 40).
+#define LOG_SND(name)                                                          \
+    EXPORT int name(uint32_t a, uint32_t b, uint32_t c, uint32_t d);           \
+    EXPORT int name(uint32_t a, uint32_t b, uint32_t c, uint32_t d)            \
+    {                                                                          \
+        typedef int (*fn)(uint32_t, uint32_t, uint32_t, uint32_t);             \
+        static fn real;                                                        \
+        static int n;                                                          \
+        if (!real)                                                             \
+            real = (fn)dlsym(RTLD_NEXT, #name);                                \
+        const int r = real ? real(a, b, c, d) : -1;                            \
+        if (eng.active && getenv("CLASSIC_SOUND_LOG") && n++ < 40)             \
+            fprintf(stderr, "classic: " #name "(%#x, %#x, %#x, %#x) = %d\n",  \
+                    a, b, c, d, r);                                            \
+        return r;                                                              \
+    }
+LOG_SND(HALSoundPlay)
+
+// Palm OS 5's SystemPreferencesChoice: the ones about sound.
+enum { PREF_SYS_LEVEL_V20 = 8, PREF_GAME_LEVEL_V20 = 9, PREF_ALARM_LEVEL_V20 = 10,
+       PREF_SYS_VOLUME = 30, PREF_GAME_VOLUME = 31, PREF_ALARM_VOLUME = 32 };
+
+static void log_sound_prefs(const char *when)
+{
+    typedef uint32_t (*get_fn)(uint32_t);
+    get_fn get = (get_fn)dlsym(RTLD_DEFAULT, "PrefGetPreference");
+    if (!get)
+        return;
+    fprintf(stderr, "classic: %s: levels sys %u game %u alarm %u, volumes sys %u game %u alarm %u\n",
+            when, get(PREF_SYS_LEVEL_V20), get(PREF_GAME_LEVEL_V20), get(PREF_ALARM_LEVEL_V20),
+            get(PREF_SYS_VOLUME), get(PREF_GAME_VOLUME), get(PREF_ALARM_VOLUME));
+}
+
+// Called by the Sound Manager in a Palm OS task, as it starts.
+EXPORT int HALSoundOff(uint32_t a, uint32_t b, uint32_t c, uint32_t d);
+EXPORT int HALSoundOff(uint32_t a, uint32_t b, uint32_t c, uint32_t d)
+{
+    typedef int (*fn)(uint32_t, uint32_t, uint32_t, uint32_t);
+    static fn real;
+    static int n;
+    if (!real)
+        real = (fn)dlsym(RTLD_NEXT, "HALSoundOff");
+    const int r = real ? real(a, b, c, d) : -1;
+    if (eng.active && getenv("CLASSIC_SOUND_LOG") && n++ < 3)
+        log_sound_prefs("HALSoundOff");
+    return r;
+}
+LOG_SND(HALSoundOpen)
+LOG_SND(HALSoundIoctl)
+LOG_SND(HALSoundWrite)
+
 // ---------------------------------------------------------------- Luna
 
 // LSError as webOS's luna-service2 laid it out; only ever handed back here.
@@ -395,6 +565,9 @@ EXPORT int LSCall(void *handle, const char *uri, const char *payload, void *call
     if (!c)
         return 0;
     c->uri = uri ? classic_luna(uri, payload, eng.app_id, c->payload, sizeof(c->payload)) : NULL;
+    if (getenv("CLASSIC_SOUND_LOG"))
+        fprintf(stderr, "classic: luna %s %s %s%s\n", c->uri ? "->" : "dropped", uri ? uri : "",
+                payload ? payload : "", callback ? " (expects an answer)" : "");
     if (!c->uri) {
         free(c);
         return 1;

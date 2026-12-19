@@ -138,6 +138,17 @@ static int set_up_folders(void)
     // .prc and .pdb files: it imports and removes them when it starts.
     if (make_dirs(host.run) != 0)
         return -1;
+    // The jail sets HOME to the app's folder, which is root's: libpulse then
+    // says "Home directory ... not ours." and Palm OS has no sound. Give it
+    // a home of its own, and the server the jail mounts.
+    setenv("HOME", host.run, 1);
+    char flag[PATH_MAX + 32];
+    snprintf(flag, sizeof(flag), "%s/.sound-log", host.data);
+    if (access(flag, F_OK) == 0)
+        setenv("CLASSIC_SOUND_LOG", "1", 1);
+    if (!getenv("PULSE_SERVER"))
+        setenv("PULSE_SERVER", "unix:/var/run/pulse/native", 1);
+
     // a PDK app's stderr goes nowhere: keep it, and the engine's, beside the pipes
     char log[PATH_MAX + 16];
     snprintf(log, sizeof(log), "%s/classic.log", host.run);

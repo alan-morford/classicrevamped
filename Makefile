@@ -31,8 +31,13 @@ all: $(IPK)
 $(DEVROOT)/libc.so:
 	tools/fetch-devroot.sh $(OUT)/devroot
 
-$(OUT)/classic: $(SRC) $(HDR) $(DEVROOT)/libc.so
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(SRC) $(LIBS)
+# engine.c's functions run inside Palm OS's tasks, and some call into it:
+# Palm OS's native code keeps its globals in r9, which they must not touch.
+$(OUT)/engine.o: src/engine.c $(HDR) | $(DEVROOT)/libc.so
+	$(CC) $(CFLAGS) -ffixed-r9 -c -o $@ src/engine.c
+
+$(OUT)/classic: src/host.c src/classic_util.c $(OUT)/engine.o $(HDR) $(DEVROOT)/libc.so
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ src/host.c src/classic_util.c $(OUT)/engine.o $(LIBS)
 	@# the TouchPad's glibc is 2.8: nothing newer may be asked for
 	@if $(TC)/bin/arm-linux-gnueabi-readelf -V $@ | grep -oE 'GLIBC_2\.([9]|[1-9][0-9])\b' | sort -u | grep .; then \
 	    echo "$@ needs a glibc newer than the TouchPad's" >&2; rm -f $@; exit 1; fi
