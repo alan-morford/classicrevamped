@@ -1,10 +1,10 @@
 {
-    "id": "org.webosports.app.classic",
-    "version": "3.0.0",
+    "id": "org.webosports.app.classicrevamped",
+    "version": "1.0.0",
     "vendor": "webOS Ports",
     "type": "pdk",
     "main": "classic",
-    "title": "Classic",
+    "title": "Classic Revamped",
     "icon": "icon.png",
     "requiredMemory": 64
 }

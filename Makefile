@@ -42,12 +42,12 @@ $(OUT)/classic: src/host.c src/classic_util.c $(OUT)/engine.o $(HDR) $(DEVROOT)/
 	@if $(TC)/bin/arm-linux-gnueabi-readelf -V $@ | grep -oE 'GLIBC_2\.([9]|[1-9][0-9])\b' | sort -u | grep .; then \
 	    echo "$@ needs a glibc newer than the TouchPad's" >&2; rm -f $@; exit 1; fi
 
-$(IPK): $(OUT)/classic appinfo.json $(wildcard $(ENGINE)/lib/* $(ENGINE)/palmos/rom0/* $(ENGINE)/icon.png)
-	@for f in lib/libMA_PalmosLinuxDal.so palmos/rom0/ROM.bin icon.png; do \
+$(IPK): $(OUT)/classic appinfo.json assets/icon.png $(wildcard $(ENGINE)/lib/* $(ENGINE)/palmos/rom0/*)
+	@for f in lib/libMA_PalmosLinuxDal.so palmos/rom0/ROM.bin; do \
 	    test -f $(ENGINE)/$$f || { echo "$(ENGINE)/$$f is missing: git clone https://github.com/webOS-ports/classic-engine $(ENGINE)" >&2; exit 1; }; done
 	rm -rf $(OUT)/ipk $@
 	mkdir -p $(OUT)/ipk/data/usr/palm/applications/$(APP_ID)/engine $(OUT)/ipk/control
-	cp appinfo.json $(ENGINE)/icon.png $(OUT)/ipk/data/usr/palm/applications/$(APP_ID)/
+	cp appinfo.json assets/icon.png $(OUT)/ipk/data/usr/palm/applications/$(APP_ID)/
 	cp -r $(ENGINE)/lib $(ENGINE)/palmos $(OUT)/ipk/data/usr/palm/applications/$(APP_ID)/engine/
 	cp $(OUT)/classic $(OUT)/ipk/data/usr/palm/applications/$(APP_ID)/classic
 	printf 'Package: %s\nVersion: %s\nArchitecture: all\nMaintainer: webOS Ports\nDescription: Palm OS applications on the TouchPad\nSection: misc\nPriority: optional\n' \

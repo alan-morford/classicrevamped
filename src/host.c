@@ -37,7 +37,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#define DEFAULT_APP_ID "org.webosports.app.classic"
+#define DEFAULT_APP_ID "org.webosports.app.classicrevamped"
 
 enum { PIPE_SCREEN, PIPE_CERT, PIPE_CTRL, PIPE_KEYS, PIPE_COUNT };
 static const char *const pipe_name[PIPE_COUNT] = { "mafb", "macert", "mactrl", "makbd" };
@@ -138,6 +138,18 @@ static int set_up_folders(void)
     // .prc and .pdb files: it imports and removes them when it starts.
     if (make_dirs(host.run) != 0)
         return -1;
+    // Each app's jail runs as a user of its own, and a reinstall can bring a
+    // new one; a run folder a former user left behind in /tmp (sticky) can
+    // be neither written nor removed. Then this user takes one of its own.
+    if (access(host.run, W_OK) != 0) {
+        char own[PATH_MAX];
+        if (snprintf(own, sizeof(own), "%s-%u", host.run, (unsigned)getuid()) >= (int)sizeof(own) ||
+            make_dirs(own) != 0 || access(own, W_OK) != 0) {
+            fprintf(stderr, "classic: %s is not ours to write\n", host.run);
+            return -1;
+        }
+        snprintf(host.run, PATH_MAX, "%s", own);
+    }
     // The jail sets HOME to the app's folder, which is root's: libpulse then
     // says "Home directory ... not ours." and Palm OS has no sound. Give it
     // a home of its own, and the server the jail mounts.

@@ -31,6 +31,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <semaphore.h>
+#include <signal.h>
+#include <ucontext.h>
 #include <spawn.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -234,6 +237,53 @@ EXPORT int mkstemp(char *template)
     const size_t n = strlen(template), m = strlen(p_buf);
     if (fd >= 0 && n >= 6 && m >= 6)
         memcpy(template + n - 6, p_buf + m - 6, 6);
+    return fd;
+}
+
+// ---------------------------------------------------------------- shared objects
+
+// The engine's named semaphore and shared memory (/dev/shm) outlive it. Each
+// app's jail runs as a user of its own, and a reinstall can bring a new one:
+// what a former user left can then not be opened, and Palm OS crashed on
+// it. /dev/shm is not sticky, so the leftover can go and be made anew.
+EXPORT sem_t *sem_open(const char *name, int flags, ...)
+{
+    typedef sem_t *(*fn)(const char *, int, ...);
+    static fn real;
+    if (!real)
+        real = (fn)dlsym(RTLD_NEXT, "sem_open");
+    mode_t mode = 0;
+    unsigned value = 0;
+    if (flags & O_CREAT) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = va_arg(ap, mode_t);
+        value = va_arg(ap, unsigned);
+        va_end(ap);
+    }
+    sem_t *s = real(name, flags, mode, value);
+    if (s == SEM_FAILED && errno == EACCES && (flags & O_CREAT) && eng.active) {
+        fprintf(stderr, "classic: semaphore %s was another user's: made anew\n", name);
+        sem_unlink(name);
+        s = real(name, flags, mode, value);
+    }
+    return s;
+}
+
+EXPORT int shm_open(const char *name, int flags, mode_t mode)
+{
+    typedef int (*fn)(const char *, int, mode_t);
+    static fn real;
+    if (!real)
+        real = (fn)dlsym(RTLD_NEXT, "shm_open");
+    int fd = real(name, flags, mode);
+    if (fd < 0 && errno == EACCES && (flags & O_CREAT) && eng.active) {
+        fprintf(stderr, "classic: shared memory %s was another user's: made anew\n", name);
+        int (*unlink_shm)(const char *) = (int (*)(const char *))dlsym(RTLD_DEFAULT, "shm_unlink");
+        if (unlink_shm)
+            unlink_shm(name);
+        fd = real(name, flags, mode);
+    }
     return fd;
 }
 
@@ -492,6 +542,29 @@ EXPORT int LSCall(void *handle, const char *uri, const char *payload, void *call
 
 // ---------------------------------------------------------------- start
 
+// When Palm OS crashes, where: the log gets the faulting address, and the
+// code that was running and its caller, each in its library.
+static void say_where(const char *what, uintptr_t a)
+{
+    Dl_info in;
+    if (dladdr((void *)a, &in) && in.dli_fname)
+        fprintf(stderr, "classic:   %s %#lx: %s+%#lx (%s)\n", what, (unsigned long)a, in.dli_fname,
+                (unsigned long)(a - (uintptr_t)in.dli_fbase), in.dli_sname ? in.dli_sname : "?");
+    else
+        fprintf(stderr, "classic:   %s %#lx\n", what, (unsigned long)a);
+}
+
+static void crashed(int sig, siginfo_t *si, void *context)
+{
+    const ucontext_t *uc = context;
+    fprintf(stderr, "classic: Palm OS crashed: signal %d at address %p\n", sig, si->si_addr);
+    say_where("pc", uc->uc_mcontext.arm_pc);
+    say_where("lr", uc->uc_mcontext.arm_lr);
+    fflush(stderr);
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
 int classic_engine_run(const struct classic_dirs *dirs, void *fb, const char *app_id)
 {
     // what PalmClassic was linked against, in an order in which each finds
@@ -504,6 +577,12 @@ int classic_engine_run(const struct classic_dirs *dirs, void *fb, const char *ap
     eng.fb = fb;
     eng.app_id = app_id;
     eng.active = 1;
+    struct sigaction sa = { 0 };
+    sa.sa_sigaction = crashed;
+    sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGSEGV, &sa, NULL);
+    sigaction(SIGBUS, &sa, NULL);
+    sigaction(SIGILL, &sa, NULL);
     int (*parts_main)(int, void *) = NULL;
     for (size_t i = 0; i < sizeof(libs) / sizeof(libs[0]); i++) {
         void *h = dlopen(libs[i], RTLD_LAZY | RTLD_GLOBAL);

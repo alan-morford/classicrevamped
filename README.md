@@ -1,4 +1,4 @@
-# Classic for the HP TouchPad
+# Classic Revamped for the HP TouchPad
 
 MotionApps' Classic ran Palm OS 5 applications on webOS phones. This brings it
 back on the HP TouchPad with the community's webOS 3.1/3.2, full screen.
@@ -49,9 +49,12 @@ glibc 2.8.
 
 ```sh
 git clone https://github.com/webOS-ports/classic-engine third_party/classic-engine
-make            # build/org.webosports.app.classic_<ver>_all.ipk
-make install    # closes a running Classic, installs with appinstaller
+make            # build/org.webosports.app.classicrevamped_<ver>_all.ipk
+make install    # closes a running Classic Revamped, installs with appinstaller
 make test       # the scaler, on the build machine
 ```
 
 `tools/novacom.sh` uses the Windows `novacom.exe` from WSL, since WSL has no USB.
+
+The launcher icon, `assets/icon.png`, is drawn by `tools/make-icon.py`
+(`python3 tools/make-icon.py assets/icon.png 64`; it needs Pillow).
