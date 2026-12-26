@@ -48,6 +48,13 @@ device's natural way up: portrait on the TouchPad, landscape on the TouchPad
 Go. The card tells them apart by `BUILDNAME` in `/etc/palm-build-info`
 (`Nova-HP-Topaz`, `Nova-HP-Opal`), as vitayt does.
 
+**The screen's timeout.** webOS keeps the screen lit for a full-screen PDK
+window unless told not to, and the card says so before its window opens. Said
+later, a card opened while the screen is off leaves webOS counting one block too
+many, and then nothing times out until webOS restarts. Being put away and the
+screen going off look the same to SDL, so the card also follows
+`palm://com.palm.display/status`: only the first leaves the Palm application.
+
 Ported from [pdk-luneos](https://github.com/webOS-ports/pdk-luneos)'s
 `src/classic` (branch `herrie/classic`), Apache-2.0 (`LICENSE`). The
 engine comes from [classic-engine](https://github.com/webOS-ports/classic-engine).

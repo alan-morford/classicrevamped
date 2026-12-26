@@ -636,6 +636,8 @@ static void sense(void)
         set_turn(host.next_turn);
 }
 
+static atomic_int screen_dark;   // dimmed or off
+
 static Uint32 away_tick(Uint32 interval, void *unused)
 {
     (void)interval;
@@ -645,8 +647,9 @@ static Uint32 away_tick(Uint32 interval, void *unused)
 }
 
 // webOS takes the card out of front for a moment whenever it is turned, and
-// saving leaves the application, so only a card that stays away is saved. One
-// closed before that is saved by stop_engine().
+// saving leaves the application, so only a card that stays away is saved. It
+// does the same when the screen dims or goes off: then the application stays,
+// to be there when it is lit again. What was not saved, stop_engine() saves.
 static void set_active(int active)
 {
     if (host.away)
@@ -654,6 +657,21 @@ static void set_active(int active)
     host.away = active ? NULL : SDL_AddTimer(AWAY_MS, away_tick, NULL);
     atomic_store(&host.active, active);
     PDL_EnableSensor(PDL_SENSOR_ORIENTATION, active ? PDL_TRUE : PDL_FALSE);
+}
+
+// The first reply has "state", the later ones "event".
+static PDL_bool on_display(PDL_ServiceParameters *p, void *unused)
+{
+    (void)unused;
+    char event[32] = "", state[32] = "";
+    PDL_GetParamString(p, "event", event, sizeof(event));
+    PDL_GetParamString(p, "state", state, sizeof(state));
+    if (strcmp(event, "displayOn") == 0 || strcmp(state, "on") == 0)
+        atomic_store(&screen_dark, 0);
+    else if (strcmp(event, "displayOff") == 0 || strcmp(event, "displayDimmed") == 0 ||
+             strcmp(state, "off") == 0 || strcmp(state, "dimmed") == 0)
+        atomic_store(&screen_dark, 1);
+    return PDL_TRUE;
 }
 
 // The rotation lock of the system's menu: 0 or not there when it is off.
@@ -904,6 +922,12 @@ static int open_window(void)
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_TIMER) != 0)
         return -1;
     PDL_Init(0);
+    // Let the screen dim and sleep as usual: webOS keeps it lit for a
+    // full-screen PDK window otherwise. This must come before the window. One
+    // that opens while the screen is off, as for an alarm, is counted twice
+    // and let go once, and then no screen timeout works, in any application,
+    // until webOS restarts.
+    PDL_ScreenTimeoutEnable(PDL_TRUE);
     // the TouchPad's native, landscape screen: 1024x768
     host.surface = SDL_SetVideoMode(0, 0, 32, SDL_SWSURFACE);
     if (!host.surface)
@@ -918,12 +942,13 @@ static int open_window(void)
     host.swap_rb = f->Rmask == 0x000000ff;
     SDL_EnableUNICODE(1);
     SDL_EnableKeyRepeat(SDL_DEFAULT_REPEAT_DELAY, SDL_DEFAULT_REPEAT_INTERVAL);
-    PDL_ScreenTimeoutEnable(PDL_TRUE);
     // two thumbs, not a palm to be ignored
     PDL_SetTouchAggression(PDL_AGGRESSION_MORETOUCHES);
     PDL_ServiceCallWithCallback("palm://com.palm.systemservice/getPreferences",
                                 "{\"subscribe\":true,\"keys\":[\"rotationLock\"]}",
                                 on_preferences, NULL, PDL_FALSE);
+    PDL_ServiceCallWithCallback("palm://com.palm.display/status", "{\"subscribe\":true}", on_display,
+                                NULL, PDL_FALSE);
     find_device();
     set_active(1);
     set_turn(0);
@@ -980,7 +1005,8 @@ int main(int argc, char **argv)
                 offer_update();
             } else if (e.user.code == EV_CLOSE)
                 running = 0;
-            else if (e.user.code == EV_AWAY && !atomic_load(&host.active)) {
+            else if (e.user.code == EV_AWAY && !atomic_load(&host.active) &&
+                     !atomic_load(&screen_dark)) {
                 // so that it stays down when we come back
                 host.keyboard = 0;
                 save();
