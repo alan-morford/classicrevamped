@@ -9,8 +9,18 @@
 #define CLASSIC_LUNA_SEND "/usr/bin/luna-send"
 #endif
 
-// Run Palm OS in the calling process, drawing into fb (PALM_FB_BYTES, shared
-// with the host). Returns only when it could not be started.
-int classic_engine_run(const struct classic_dirs *dirs, void *fb, const char *app_id);
+// The launcher's key with this for its key code means: leave the application,
+// so that it saves. In the launcher, where the key would go on to the next
+// category, it does nothing.
+#define CLASSIC_LEAVE 0x4c56
+
+// What the two processes share: the screen, and a word from the engine.
+struct classic_shared {
+    uint16_t fb[PALM_W * PALM_H];
+    volatile int in_launcher;   // the launcher is the application in front
+};
+
+// Run Palm OS in the calling process, with its screen in `shared`. Returns only when it could not be started.
+int classic_engine_run(const struct classic_dirs *dirs, struct classic_shared *shared, const char *app_id);
 
 #endif

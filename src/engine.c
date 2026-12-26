@@ -58,7 +58,7 @@
 static struct {
     int active;
     struct classic_dirs dirs;
-    void *fb;
+    struct classic_shared *shared;
     const char *app_id;
 } eng;
 
@@ -363,7 +363,7 @@ EXPORT void *shmat(int id, const void *addr, int flags)
 {
     REAL(shmat);
     if (eng.active && id == FB_ID)
-        return eng.fb;
+        return eng.shared->fb;
     return real_shmat(id, addr, flags);
 }
 
@@ -449,10 +449,84 @@ EXPORT uint32_t HALKeyGetState(void)
     return k;
 }
 
+// Whether Palm OS's launcher is the application in front. Only Palm OS's own
+// UI thread may ask for that (it ends the process if another one does), so it
+// is noted each time that thread comes here to wait for an event.
+static void note_front(void)
+{
+    typedef int (*cur_fn)(uint32_t *id);
+    typedef int (*info_fn)(uint32_t id, char *name, uint16_t *attributes, uint16_t *version,
+                           uint32_t *created, uint32_t *modified, uint32_t *backed_up,
+                           uint32_t *changes, uint32_t *app_info, uint32_t *sort_info,
+                           uint32_t *type, uint32_t *creator);
+    static cur_fn cur;
+    static info_fn info;
+    static uint32_t last;
+    if (!cur || !info) {
+        cur = (cur_fn)dlsym(RTLD_DEFAULT, "SysCurAppDatabase");
+        info = (info_fn)dlsym(RTLD_DEFAULT, "DmDatabaseInfo");
+        if (!cur || !info)
+            return;
+    }
+    uint32_t id = 0, creator = 0;
+    if (cur(&id) != 0 || id == last)
+        return;
+    last = id;
+    eng.shared->in_launcher =
+        info(id, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, &creator) == 0 &&
+        creator == 0x6c6e6368;          // 'lnch'
+}
+
+EXPORT int KALEventGroupWait(void *group, int a, int b, int c, int d, int e);
+EXPORT int KALEventGroupWait(void *group, int a, int b, int c, int d, int e)
+{
+    typedef int (*fn)(void *, int, int, int, int, int);
+    static fn real;
+    static pthread_t ui;                // the first to wait is the UI's
+    static int asking;
+    if (!real) {
+        real = (fn)dlsym(RTLD_NEXT, "KALEventGroupWait");
+        ui = pthread_self();
+    }
+    if (pthread_equal(ui, pthread_self()) && !asking) {
+        asking = 1;
+        note_front();
+        asking = 0;
+    }
+    return real(group, a, b, c, d, e);
+}
+
+// What the host sends through mactrl arrives here. For a character (1), the
+// event is its code, key code and modifiers.
+EXPORT int HALEventPost(int what, uint16_t *event);
+EXPORT int HALEventPost(int what, uint16_t *event)
+{
+    typedef int (*fn)(int, uint16_t *);
+    static fn real;
+    if (!real)
+        real = (fn)dlsym(RTLD_NEXT, "HALEventPost");
+    if (what == 1 && event && event[1] == CLASSIC_LEAVE) {
+        if (eng.shared->in_launcher)
+            return 0;
+        event[1] = 0;
+    }
+    return real ? real(what, event) : 0;
+}
+
 // ---------------------------------------------------------------- Luna
 
 // LSError as webOS's luna-service2 laid it out; only ever handed back here.
 struct ls_error { int word[7]; };
+
+// The host's own calls, PDL's among them, go to the real library.
+#define REAL_LS(name, ...)                                                     \
+    if (!eng.active) {                                                         \
+        static __typeof__(&name) real;                                         \
+        if (!real)                                                             \
+            real = (__typeof__(&name))dlsym(RTLD_NEXT, #name);                 \
+        if (real)                                                              \
+            return real(__VA_ARGS__);                                          \
+    }
 
 EXPORT int LSErrorInit(struct ls_error *e);
 EXPORT void LSErrorFree(struct ls_error *e);
@@ -462,19 +536,19 @@ EXPORT int LSCall(void *handle, const char *uri, const char *payload, void *call
 
 EXPORT int LSErrorInit(struct ls_error *e)
 {
+    REAL_LS(LSErrorInit, e);
     memset(e, 0, sizeof(*e));
     return 1;
 }
 
 EXPORT void LSErrorFree(struct ls_error *e)
 {
-    (void)e;
+    REAL_LS(LSErrorFree, e);
 }
 
 EXPORT int LSRegister(const char *name, void **handle, struct ls_error *e)
 {
-    (void)name;
-    (void)e;
+    REAL_LS(LSRegister, name, handle, e);
     if (handle)
         *handle = &eng;         // only ever compared with NULL and passed back
     return 1;
@@ -518,11 +592,7 @@ static void *send_call(void *arg)
 EXPORT int LSCall(void *handle, const char *uri, const char *payload, void *callback,
                   void *context, void *token, struct ls_error *e)
 {
-    (void)handle;
-    (void)callback;
-    (void)context;
-    (void)token;
-    (void)e;
+    REAL_LS(LSCall, handle, uri, payload, callback, context, token, e);
     struct luna_call *c = malloc(sizeof(*c));
     if (!c)
         return 0;
@@ -565,7 +635,7 @@ static void crashed(int sig, siginfo_t *si, void *context)
     raise(sig);
 }
 
-int classic_engine_run(const struct classic_dirs *dirs, void *fb, const char *app_id)
+int classic_engine_run(const struct classic_dirs *dirs, struct classic_shared *shared, const char *app_id)
 {
     // what PalmClassic was linked against, in an order in which each finds
     // the data of those it uses. The rest Palm OS loads itself.
@@ -574,7 +644,7 @@ int classic_engine_run(const struct classic_dirs *dirs, void *fb, const char *ap
         "libMA_Emul68kStub.so", "libMA_PalmosLinuxDal.so", "libMA_Ui.so", "libMA_PmSystem.so",
     };
     eng.dirs = *dirs;
-    eng.fb = fb;
+    eng.shared = shared;
     eng.app_id = app_id;
     eng.active = 1;
     struct sigaction sa = { 0 };

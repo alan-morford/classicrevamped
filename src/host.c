@@ -16,6 +16,7 @@
 #define _GNU_SOURCE
 #include "classic_util.h"
 #include "engine.h"
+#include "update.h"
 
 #include <SDL.h>
 #include <PDL.h>
@@ -49,9 +50,18 @@ enum { CTRL_CHR = 1, CTRL_PEN_DOWN = 2, CTRL_PEN_UP = 3, CTRL_PEN_MOVE = 4 };
 #define FRAME_MS  16            // at most one frame in this time
 #define SETTLE_MS 40            // and one this long after the last change
 #define REPEAT_MS 100           // a button held down
+#define SENSE_MS  250           // between looks at which way up we are
+#define AWAY_MS   1500          // out of front this long: put away, so save
+#define CLOSE_MS  2500          // after Preware was opened, to be replaced
+#define FINGERS   10
 
 // SDL_USEREVENT codes
-enum { EV_FRAME = 1, EV_REPEAT = 2 };
+enum { EV_FRAME = 1, EV_REPEAT = 2, EV_SENSE = 3, EV_AWAY = 4, EV_CLOSE = 5 };
+
+struct finger {
+    enum classic_zone zone;     // where it landed; ZONE_NONE: not down
+    unsigned held;              // the buttons it holds
+};
 
 static int quit_pipe[2] = { -1, -1 };   // SIGTERM, to the watcher thread
 
@@ -59,7 +69,8 @@ static struct {
     char engine[PATH_MAX], data[PATH_MAX], card[PATH_MAX], run[PATH_MAX];
     struct classic_dirs dirs;
     int pipe[PIPE_COUNT];
-    uint16_t *fb;
+    struct classic_shared *shared;
+    const uint16_t *fb;
     pid_t child;
     atomic_int frame_pending;
     atomic_int stop;
@@ -67,11 +78,19 @@ static struct {
     int swap_rb;                // the surface is ABGR, not ARGB
     struct classic_layout layout;
     int touched;                // Palm OS had input since save()
-    int pen_down;
     int keyboard;               // the on-screen keyboard is up
     int full;                   // the next frame draws the whole card
-    enum classic_button pressed;
+    int scrolled;               // the update's notes moved
+    struct finger finger[FINGERS];
+    unsigned held;              // the buttons all fingers hold, as Palm OS knows
+    unsigned lit;               // the buttons drawn as held
+    enum classic_button newest; // the one that repeats
     SDL_TimerID repeat;
+    SDL_TimerID away;           // running while the card is newly out of front
+    int turn, next_turn;        // quarters clockwise: drawn, and last sensed
+    int normal_turn;            // the turn for the sensor's "normal"
+    atomic_int active;          // the card is in front
+    atomic_int turn_locked;     // the owner locked the TouchPad's rotation
 } host;
 
 // ---------------------------------------------------------------- folders
@@ -204,11 +223,13 @@ static int set_up_folders(void)
 
 static int start_engine(void)
 {
-    host.fb = mmap(NULL, PALM_FB_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-    if (host.fb == MAP_FAILED) {
+    host.shared = mmap(NULL, sizeof(*host.shared), PROT_READ | PROT_WRITE,
+                       MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (host.shared == MAP_FAILED) {
         perror("classic: frame buffer");
         return -1;
     }
+    host.fb = host.shared->fb;
     const char *id = getenv("APP_ID");
     const pid_t parent = getpid();
     fflush(NULL);
@@ -227,14 +248,15 @@ static int start_engine(void)
         signal(SIGHUP, SIG_IGN);
         if (getppid() != parent)
             _exit(1);
-        classic_engine_run(&host.dirs, host.fb, id && *id ? id : DEFAULT_APP_ID);
+        classic_engine_run(&host.dirs, host.shared, id && *id ? id : DEFAULT_APP_ID);
         _exit(1);
     }
     return 0;
 }
 
-static void send_chr(int chr);
+static void send_ctrl(int what, int a, int b, int c);
 static void redraw_all(void);
+static void ask_for_frame(void);
 
 static int engine_gone(int options)
 {
@@ -277,13 +299,13 @@ static int64_t last_write(void)
 
 // Palm OS writes what an application changed when one leaves it, not before:
 // a memo just typed is only in its memory. So leave it, for the launcher, as
-// the front end on webOS 1.x/2.x did. In the launcher the same key goes on to
-// the next category, so it is sent only after input.
+// the front end on webOS 1.x/2.x did. CLASSIC_LEAVE: not when the launcher is
+// what is in front, as its key goes on to the next category there.
 static void save(void)
 {
     if (!host.touched)
         return;
-    send_chr(classic_button_chr(BTN_HOME));
+    send_ctrl(CTRL_CHR, classic_button_chr(BTN_HOME), CLASSIC_LEAVE, CMD_KEY);
     host.touched = 0;
 }
 
@@ -337,13 +359,19 @@ static int watch_engine(void *unused)
     (void)unused;
     char buf[4096];
     int changed = 0;
+    Uint32 sensed = SDL_GetTicks();
     while (!atomic_load(&host.stop)) {
         struct pollfd p[3] = {
             { .fd = host.pipe[PIPE_SCREEN], .events = POLLIN },
             { .fd = host.pipe[PIPE_CERT], .events = POLLIN },
             { .fd = quit_pipe[0], .events = POLLIN },
         };
-        const int n = poll(p, 3, changed ? SETTLE_MS : 500);
+        const int active = atomic_load(&host.active);
+        const int n = poll(p, 3, changed ? SETTLE_MS : active ? SENSE_MS : 500);
+        if (active && SDL_GetTicks() - sensed >= SENSE_MS) {
+            sensed = SDL_GetTicks();
+            push_user(EV_SENSE);
+        }
         if (n > 0 && p[2].revents) {
             // closed from outside: the main loop saves and stops Palm OS
             SDL_Event e;
@@ -415,57 +443,229 @@ static void set_keyboard(int up)
     PDL_SetKeyboardState(up ? PDL_TRUE : PDL_FALSE);
 }
 
-static void press(enum classic_button b)
+// Tell Palm OS which buttons the fingers now hold between them. Its keys are
+// bits of one mask, so any number can be down at once.
+static void update_buttons(void)
 {
-    host.pressed = b;
-    if (classic_button_key(b)) {
-        send_key(classic_button_key(b), 1);
-        if (!host.repeat)
-            host.repeat = SDL_AddTimer(REPEAT_MS, repeat_tick, NULL);
-    } else if (classic_button_chr(b)) {
-        send_chr(classic_button_chr(b));
-    } else if (b == BTN_KEYBOARD) {
-        set_keyboard(!host.keyboard);
+    unsigned now = 0;
+    for (int f = 0; f < FINGERS; f++)
+        now |= host.finger[f].held;
+    const unsigned went = host.held & ~now, came = now & ~host.held;
+    if (!went && !came)
+        return;
+    host.held = now;
+    for (int i = 0; i < BTN_COUNT; i++)
+        if ((went & BTN_BIT(i)) && classic_button_key((enum classic_button)i))
+            send_key(classic_button_key((enum classic_button)i), 0);
+    for (int i = 0; i < BTN_COUNT; i++) {
+        const enum classic_button b = (enum classic_button)i;
+        if (!(came & BTN_BIT(i)))
+            continue;
+        if (classic_button_key(b)) {
+            send_key(classic_button_key(b), 1);
+            host.newest = b;
+        } else if (classic_button_chr(b)) {
+            send_chr(classic_button_chr(b));
+        } else if (b == BTN_KEYBOARD) {
+            set_keyboard(!host.keyboard);
+        }
     }
-    redraw_all();
-}
-
-static void release(void)
-{
-    if (host.repeat) {
+    // the newest repeats; when it is let go, one that is still held does
+    if (host.newest != BTN_NONE && !(now & BTN_BIT(host.newest)))
+        host.newest = BTN_NONE;
+    for (int i = 0; i < BTN_COUNT && host.newest == BTN_NONE; i++)
+        if ((now & BTN_BIT(i)) && classic_button_key((enum classic_button)i))
+            host.newest = (enum classic_button)i;
+    if (host.repeat && (came || host.newest == BTN_NONE)) {
         SDL_RemoveTimer(host.repeat);
         host.repeat = NULL;
     }
-    if (classic_button_key(host.pressed))
-        send_key(classic_button_key(host.pressed), 0);
-    host.pressed = BTN_NONE;
+    if (!host.repeat && host.newest != BTN_NONE)
+        host.repeat = SDL_AddTimer(REPEAT_MS, repeat_tick, NULL);
+    ask_for_frame();
+}
+
+static int fingers_down(void)
+{
+    for (int f = 0; f < FINGERS; f++)
+        if (host.finger[f].zone != ZONE_NONE)
+            return 1;
+    return 0;
+}
+
+static Uint32 close_tick(Uint32 interval, void *unused)
+{
+    (void)interval;
+    (void)unused;
+    push_user(EV_CLOSE);
+    return 0;
+}
+
+// Preware replaces this app's files: close, once it is in front.
+static void preware_opened(void)
+{
+    SDL_AddTimer(CLOSE_MS, close_tick, NULL);
+}
+
+// The update's offer waits for the launcher, so as never to come between a
+// game and its player, and for the fingers to be up.
+static void offer_update(void)
+{
+    if (!update_waiting() || !host.shared->in_launcher || fingers_down())
+        return;
+    if (host.keyboard)
+        set_keyboard(0);
+    update_show();
     redraw_all();
 }
 
-// Touches come as mouse events; `which` is the finger. Only the first finger
-// is Palm OS's pen.
-static void pointer(Uint8 type, int x, int y)
+static void offer_touched(Uint8 type, int which, int x, int y)
 {
+    switch (update_touch(type, which, x, y)) {
+    case UPDATE_SCROLLED:
+        host.scrolled = 1;
+        ask_for_frame();
+        break;
+    case UPDATE_INSTALL:
+        update_install(preware_opened);
+        update_hide();
+        redraw_all();
+        break;
+    case UPDATE_LATER:
+        update_hide();
+        redraw_all();
+        break;
+    case UPDATE_NOTHING:
+        break;
+    }
+}
+
+// Touches come as mouse events; `which` is the finger. Each does its own
+// thing. The first one on the Palm screen is Palm OS's pen: it has only one.
+static void pointer(Uint8 type, int which, int x, int y)
+{
+    if (which >= FINGERS || host.layout.screen.w <= 0)
+        return;
+    struct finger *f = &host.finger[which];
     int px, py;
-    const int on_screen = classic_pen(&host.layout, x, y, &px, &py);
+    classic_unturn_point(host.turn, host.surface->w, host.surface->h, &x, &y);
+    if (update_visible()) {
+        offer_touched(type, which, x, y);
+        return;
+    }
+    classic_pen(&host.layout, x, y, &px, &py);
     if (type == SDL_MOUSEBUTTONDOWN) {
-        const enum classic_button b = classic_button_at(&host.layout, x, y);
-        if (on_screen) {
-            host.pen_down = 1;
-            send_ctrl(CTRL_PEN_DOWN, 0, px, py);
-        } else if (b != BTN_NONE) {
-            press(b);
+        const enum classic_zone was = f->zone;
+        f->zone = classic_zone_at(&host.layout, x, y);
+        f->held = classic_held(&host.layout, f->zone, x, y, 0, 1);
+        if (was == ZONE_PEN && f->zone != ZONE_PEN)     // its lift was lost
+            send_ctrl(CTRL_PEN_UP, 0, px, py);
+        if (f->zone == ZONE_PEN) {
+            for (int o = 0; o < FINGERS; o++)
+                if (o != which && host.finger[o].zone == ZONE_PEN)
+                    f->zone = ZONE_NONE;
+            if (f->zone == ZONE_PEN)
+                send_ctrl(CTRL_PEN_DOWN, 0, px, py);
         }
     } else if (type == SDL_MOUSEMOTION) {
-        if (host.pen_down)
+        if (f->zone == ZONE_PEN)
             send_ctrl(CTRL_PEN_MOVE, 0, px, py);
+        f->held = classic_held(&host.layout, f->zone, x, y, f->held, 0);
     } else {
-        if (host.pen_down)
+        if (f->zone == ZONE_PEN)
             send_ctrl(CTRL_PEN_UP, 0, px, py);
-        host.pen_down = 0;
-        if (host.pressed != BTN_NONE)
-            release();
+        f->zone = ZONE_NONE;
+        f->held = 0;
     }
+    update_buttons();
+}
+
+// The card left the front: the fingers' lifts may never come.
+static void lift_all(void)
+{
+    for (int f = 0; f < FINGERS; f++) {
+        if (host.finger[f].zone == ZONE_PEN)
+            send_ctrl(CTRL_PEN_UP, 0, 0, 0);
+        host.finger[f].zone = ZONE_NONE;
+        host.finger[f].held = 0;
+    }
+    update_buttons();
+}
+
+// ---------------------------------------------------------------- which way up
+
+static void set_turn(int turn)
+{
+    host.turn = host.next_turn = turn & 3;
+    fprintf(stderr, "classic: turned %d\n", host.turn);
+    // the system's keyboard and banners: 0 is the picture as it is, and the
+    // quarters count the other way round from ours
+    PDL_SetOrientation((PDL_Orientation)((4 - host.turn) & 3));
+    redraw_all();
+}
+
+// Which of the tablets this is, by its firmware's name.
+static void find_device(void)
+{
+    char line[256], build[256] = "";
+    FILE *f = fopen("/etc/palm-build-info", "r");
+    while (f && fgets(line, sizeof(line), f))
+        if (sscanf(line, "BUILDNAME=%255s", build) == 1)
+            break;
+    if (f)
+        fclose(f);
+    host.normal_turn = classic_normal_turn(build);
+    fprintf(stderr, "classic: device %s, sensor's normal is turn %d\n", *build ? build : "unknown",
+            host.normal_turn);
+}
+
+// Follow the sensor, but never under a finger: a game that is being played
+// stays put until it is let go.
+static void sense(void)
+{
+    PDL_SensorEvent e;
+    memset(&e, 0, sizeof(e));
+    for (int i = 0; i < 20 && PDL_PollSensor(PDL_SENSOR_ORIENTATION, &e) == PDL_NOERROR &&
+                    e.type == PDL_SENSOR_ORIENTATION; i++) {
+        const int turn = classic_turn_for(e.orientation.orientation, host.normal_turn);
+        fprintf(stderr, "classic: orientation sensor says %d\n", (int)e.orientation.orientation);
+        if (turn >= 0)
+            host.next_turn = turn;
+    }
+    if (host.next_turn != host.turn && !fingers_down() && !atomic_load(&host.turn_locked))
+        set_turn(host.next_turn);
+}
+
+static Uint32 away_tick(Uint32 interval, void *unused)
+{
+    (void)interval;
+    (void)unused;
+    push_user(EV_AWAY);
+    return 0;
+}
+
+// webOS takes the card out of front for a moment whenever it is turned, and
+// saving leaves the application, so only a card that stays away is saved. One
+// closed before that is saved by stop_engine().
+static void set_active(int active)
+{
+    if (host.away)
+        SDL_RemoveTimer(host.away);
+    host.away = active ? NULL : SDL_AddTimer(AWAY_MS, away_tick, NULL);
+    atomic_store(&host.active, active);
+    PDL_EnableSensor(PDL_SENSOR_ORIENTATION, active ? PDL_TRUE : PDL_FALSE);
+}
+
+// The rotation lock of the system's menu: 0 or not there when it is off.
+static PDL_bool on_preferences(PDL_ServiceParameters *p, void *unused)
+{
+    (void)unused;
+    if (!PDL_ParamExists(p, "rotationLock"))
+        return PDL_TRUE;
+    const int locked = PDL_GetParamInt(p, "rotationLock") != 0;
+    fprintf(stderr, "classic: rotation lock %s\n", locked ? "on" : "off");
+    atomic_store(&host.turn_locked, locked);
+    return PDL_TRUE;
 }
 
 static int key_button(SDLKey k)
@@ -510,6 +710,13 @@ static void key(const SDL_KeyboardEvent *e)
 {
     const int down = e->type == SDL_KEYDOWN;
     const SDLKey sym = e->keysym.sym;
+    if (update_visible()) {
+        if (down && (int)sym == PDLK_GESTURE_BACK) {
+            update_hide();
+            redraw_all();
+        }
+        return;
+    }
     if (down && (int)sym == PDLK_GESTURE_DISMISS_KEYBOARD) {
         host.keyboard = 0;
         redraw_all();
@@ -548,9 +755,12 @@ static Uint32 colour(int r, int g, int b)
     return SDL_MapRGB(host.surface->format, (Uint8)r, (Uint8)g, (Uint8)b);
 }
 
+// x, y, w and h are the card's, before it is turned.
 static void fill(int x, int y, int w, int h, Uint32 c)
 {
-    SDL_Rect r = { (Sint16)x, (Sint16)y, (Uint16)w, (Uint16)h };
+    struct classic_rect t = { x, y, w, h };
+    classic_turn_rect(host.turn, host.surface->w, host.surface->h, &t, &t);
+    SDL_Rect r = { (Sint16)t.x, (Sint16)t.y, (Uint16)t.w, (Uint16)t.h };
     SDL_FillRect(host.surface, &r, c);
 }
 
@@ -560,10 +770,17 @@ static void draw_button(enum classic_button b)
     const uint16_t *icon = classic_icon(b);
     if (r->w <= 0 || !icon)
         return;
-    if (b == host.pressed || (b == BTN_KEYBOARD && host.keyboard))
-        fill(r->x + 2, r->y + 2, r->w - 4, r->h - 4, colour(70, 70, 80));
+    const int lit = (host.lit & BTN_BIT(b)) != 0;
+    int part = b >= BTN_UP && b <= BTN_SELECT ? 9 : 8;      // twelfths of it
+    if (host.turn & 1) {
+        fill(r->x + 3, r->y + 3, r->w - 6, r->h - 6, lit ? colour(90, 90, 110) : colour(44, 44, 50));
+    } else {
+        // on its side: pictures alone, and a face only while held
+        fill(r->x + 2, r->y + 2, r->w - 4, r->h - 4, lit ? colour(70, 70, 80) : colour(24, 24, 28));
+        part = 6;
+    }
     const Uint32 ink = colour(200, 200, 210);
-    int dot = (r->w < r->h ? r->w : r->h) / 2 / 16;
+    int dot = (r->w < r->h ? r->w : r->h) * part / 12 / 16;
     if (dot < 1)
         dot = 1;
     const int x0 = r->x + (r->w - 16 * dot) / 2, y0 = r->y + (r->h - 16 * dot) / 2;
@@ -579,63 +796,97 @@ static void draw_button(enum classic_button b)
         }
 }
 
-// What was last drawn of Palm OS's screen, to find what changed.
+static unsigned buttons_lit(void)
+{
+    return host.held | (host.keyboard ? BTN_BIT(BTN_KEYBOARD) : 0);
+}
+
+// What was last drawn of Palm OS's screen, turned as the card is, to find
+// what changed.
 static uint16_t drawn[PALM_W * PALM_H];
 
-// Draw what changed of Palm OS's screen; everything when host.full is set
-// (the start, a button lit or let go, the card brought back).
+// Draw what changed: rows of Palm OS's screen, and buttons lit or let go.
+// Everything when host.full is set (the start, a turn, the card brought back).
 static void draw(void)
 {
+    static uint16_t now[PALM_W * PALM_H];
     atomic_store(&host.frame_pending, 0);   // before reading the screen
     SDL_Surface *s = host.surface;
-    if (classic_layout(s->w, s->h, &host.layout) != 0)
+    if (classic_layout(host.turn & 1 ? s->h : s->w, host.turn & 1 ? s->w : s->h, &host.layout) != 0)
         return;
-    const struct classic_rect *pr = &host.layout.screen;
-    const int full = host.full;
+    struct classic_rect pr;                 // the Palm screen on the surface
+    classic_turn_rect(host.turn, s->w, s->h, &host.layout.screen, &pr);
+    const int full = host.full, offer = update_visible();
     host.full = 0;
-    // the Palm rows that differ from what is on the card
-    int r0 = 0, r1 = PALM_H;
-    if (!full) {
-        while (r0 < PALM_H && memcmp(drawn + r0 * PALM_W, host.fb + r0 * PALM_W, PALM_W * 2) == 0)
-            r0++;
-        if (r0 == PALM_H)
-            return;
-        while (r1 > r0 && memcmp(drawn + (r1 - 1) * PALM_W, host.fb + (r1 - 1) * PALM_W, PALM_W * 2) == 0)
-            r1--;
+    if (offer && !full) {
+        // Palm OS's own changes wait behind it: all is drawn when it goes
+        SDL_Rect r = { 0, 0, 0, 0 };
+        if (host.scrolled)
+            update_draw(s, host.turn, host.swap_rb, 0, &r);
+        host.scrolled = 0;
+        if (r.w)
+            SDL_UpdateRects(s, 1, &r);
+        return;
     }
     // the engine may be drawing as we copy: what we missed is in its next
     // frame, which it tells us of
-    memcpy(drawn + r0 * PALM_W, host.fb + r0 * PALM_W, (size_t)(r1 - r0) * PALM_W * 2);
-    int y0 = 0, y1 = pr->h;
+    classic_turn_screen(host.turn, host.fb, now);
+    // the rows that differ from what is on the card
+    int r0 = 0, r1 = PALM_H;
+    if (!full) {
+        while (r0 < PALM_H && memcmp(drawn + r0 * PALM_W, now + r0 * PALM_W, PALM_W * 2) == 0)
+            r0++;
+        while (r1 > r0 && memcmp(drawn + (r1 - 1) * PALM_W, now + (r1 - 1) * PALM_W, PALM_W * 2) == 0)
+            r1--;
+    }
+    memcpy(drawn + r0 * PALM_W, now + r0 * PALM_W, (size_t)(r1 - r0) * PALM_W * 2);
+    int y0 = 0, y1 = pr.h;
     if (!full)
-        classic_rows_out(pr->h, r0, r1, &y0, &y1);
+        classic_rows_out(pr.h, r0, r1, &y0, &y1);
 
     const Uint32 t0 = SDL_GetTicks();
     if (full)
-        fill(0, 0, s->w, s->h, colour(24, 24, 28));
-    if (SDL_MUSTLOCK(s) && SDL_LockSurface(s) != 0)
-        return;
-    const int pitch = s->pitch / 4;
-    uint32_t *at = (uint32_t *)s->pixels + (size_t)pr->y * pitch + pr->x;
-    classic_scale_rows(drawn, at, pr->w, pitch, y0, y1);
-    if (host.swap_rb)
-        for (int y = y0; y < y1; y++) {
-            uint32_t *row = at + (size_t)y * pitch;
-            for (int x = 0; x < pr->w; x++) {
-                const uint32_t p = row[x];
-                row[x] = (p & 0xff00ff00u) | ((p >> 16) & 0xffu) | ((p & 0xffu) << 16);
+        SDL_FillRect(s, NULL, colour(24, 24, 28));
+    if (r1 > r0) {
+        if (SDL_MUSTLOCK(s) && SDL_LockSurface(s) != 0)
+            return;
+        const int pitch = s->pitch / 4;
+        uint32_t *at = (uint32_t *)s->pixels + (size_t)pr.y * pitch + pr.x;
+        classic_scale_rows(drawn, at, pr.w, pitch, y0, y1);
+        if (host.swap_rb)
+            for (int y = y0; y < y1; y++) {
+                uint32_t *row = at + (size_t)y * pitch;
+                for (int x = 0; x < pr.w; x++) {
+                    const uint32_t p = row[x];
+                    row[x] = (p & 0xff00ff00u) | ((p >> 16) & 0xffu) | ((p & 0xffu) << 16);
+                }
             }
-        }
-    if (SDL_MUSTLOCK(s))
-        SDL_UnlockSurface(s);
-    const Uint32 t1 = SDL_GetTicks();
-    if (full) {
-        for (int b = 0; b < BTN_COUNT; b++)
-            draw_button((enum classic_button)b);
-        SDL_Flip(s);
-    } else {
-        SDL_UpdateRect(s, pr->x, pr->y + y0, (Uint32)pr->w, (Uint32)(y1 - y0));
+        if (SDL_MUSTLOCK(s))
+            SDL_UnlockSurface(s);
     }
+    const Uint32 t1 = SDL_GetTicks();
+    SDL_Rect dirty[BTN_COUNT + 1];
+    int n = 0;
+    if (r1 > r0)
+        dirty[n++] = (SDL_Rect){ (Sint16)pr.x, (Sint16)(pr.y + y0), (Uint16)pr.w, (Uint16)(y1 - y0) };
+    const unsigned changed = full ? ~0u : buttons_lit() ^ host.lit;
+    host.lit = buttons_lit();
+    for (int b = 0; b < BTN_COUNT; b++) {
+        if (!(changed & BTN_BIT(b)))
+            continue;
+        draw_button((enum classic_button)b);
+        struct classic_rect t;
+        classic_turn_rect(host.turn, s->w, s->h, &host.layout.button[b], &t);
+        dirty[n++] = (SDL_Rect){ (Sint16)t.x, (Sint16)t.y, (Uint16)t.w, (Uint16)t.h };
+    }
+    if (full && offer) {
+        host.scrolled = 0;
+        update_draw(s, host.turn, host.swap_rb, 1, &dirty[0]);
+    }
+    if (full)
+        SDL_Flip(s);
+    else if (n)
+        SDL_UpdateRects(s, n, dirty);
     if (getenv("CLASSIC_TIMING"))
         fprintf(stderr, "classic: rows %d-%d: scale %u ms, show %u ms%s\n", r0, r1, t1 - t0,
                 SDL_GetTicks() - t1, full ? " (all)" : "");
@@ -668,6 +919,14 @@ static int open_window(void)
     SDL_EnableUNICODE(1);
     SDL_EnableKeyRepeat(SDL_DEFAULT_REPEAT_DELAY, SDL_DEFAULT_REPEAT_INTERVAL);
     PDL_ScreenTimeoutEnable(PDL_TRUE);
+    // two thumbs, not a palm to be ignored
+    PDL_SetTouchAggression(PDL_AGGRESSION_MORETOUCHES);
+    PDL_ServiceCallWithCallback("palm://com.palm.systemservice/getPreferences",
+                                "{\"subscribe\":true,\"keys\":[\"rotationLock\"]}",
+                                on_preferences, NULL, PDL_FALSE);
+    find_device();
+    set_active(1);
+    set_turn(0);
     return 0;
 }
 
@@ -685,7 +944,7 @@ int main(int argc, char **argv)
 {
     (void)argc;         // an alarm starts us with launch parameters; Palm OS
     (void)argv;         // finds the alarm due by itself
-    host.pressed = BTN_NONE;
+    host.newest = BTN_NONE;
     signal(SIGPIPE, SIG_IGN);
     // both before SDL, so the children have none of SDL's threads or files
     if (set_up_folders() != 0 || start_engine() != 0)
@@ -704,6 +963,8 @@ int main(int argc, char **argv)
         result = 1;
     }
     redraw_all();
+    if (result == 0)
+        update_start(host.data);
     for (int running = result == 0; running;) {
         SDL_Event e;
         if (!SDL_WaitEvent(&e))
@@ -712,18 +973,30 @@ int main(int argc, char **argv)
         case SDL_USEREVENT:
             if (e.user.code == EV_FRAME)
                 draw();
-            else if (e.user.code == EV_REPEAT && classic_button_key(host.pressed))
-                send_key(classic_button_key(host.pressed), 2);
+            else if (e.user.code == EV_REPEAT && host.newest != BTN_NONE)
+                send_key(classic_button_key(host.newest), 2);
+            else if (e.user.code == EV_SENSE) {
+                sense();
+                offer_update();
+            } else if (e.user.code == EV_CLOSE)
+                running = 0;
+            else if (e.user.code == EV_AWAY && !atomic_load(&host.active)) {
+                // so that it stays down when we come back
+                host.keyboard = 0;
+                save();
+            }
             break;
         case SDL_QUIT:
             running = 0;
             break;
         case SDL_ACTIVEEVENT:
-            if (!e.active.gain) {
-                if (host.pressed != BTN_NONE)
-                    release();
-                save();         // the card may be thrown away next
-            }
+            if (!e.active.gain)
+                lift_all();
+            set_active(e.active.gain);
+            // webOS brings back the keyboard it last had for us, even one the
+            // owner has closed since
+            if (e.active.gain)
+                set_keyboard(host.keyboard);
             redraw_all();
             break;
         case SDL_VIDEORESIZE:
@@ -731,12 +1004,10 @@ int main(int argc, char **argv)
             break;
         case SDL_MOUSEBUTTONDOWN:
         case SDL_MOUSEBUTTONUP:
-            if (e.button.which == 0)
-                pointer(e.type, e.button.x, e.button.y);
+            pointer(e.type, e.button.which, e.button.x, e.button.y);
             break;
         case SDL_MOUSEMOTION:
-            if (e.motion.which == 0)
-                pointer(e.type, e.motion.x, e.motion.y);
+            pointer(e.type, e.motion.which, e.motion.x, e.motion.y);
             break;
         case SDL_KEYDOWN:
         case SDL_KEYUP:

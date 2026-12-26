@@ -30,25 +30,55 @@ enum classic_button {
     BTN_COUNT
 };
 
+// Buttons held down together, a bit each.
+#define BTN_BIT(b) (1u << (b))
+
 struct classic_rect { int x, y, w, h; };
 
 struct classic_layout {
     struct classic_rect screen;              // the Palm screen, always square
-    struct classic_rect button[BTN_COUNT];   // w == 0: not shown on this card
+    struct classic_rect button[BTN_COUNT];   // what is drawn
+    // what a thumb may touch: larger than what is drawn there
+    struct classic_rect pad, actions;
 };
 
-// Place the Palm screen and its buttons on a card. Returns 0, or -1 for a
-// card too small to use (the layout is then untouched).
+// Place the Palm screen and its controls on a card. Upright they are below the
+// screen, for a thumb at each side: the five-way pad on the left, buttons 1 to
+// 4 on the right, the others between. On its side they are a column to the
+// right of a larger screen. Returns 0, or -1 for a card too small to use (the
+// layout is then untouched).
 int classic_layout(int card_w, int card_h, struct classic_layout *l);
+
+// What a finger does is settled by where it lands, until it lifts.
+enum classic_zone { ZONE_NONE, ZONE_PEN, ZONE_PAD, ZONE_ACTIONS, ZONE_BUTTON };
+enum classic_zone classic_zone_at(const struct classic_layout *l, int x, int y);
+
+// The buttons (BTN_BITs) a finger of that zone holds at a point of the card.
+// `was` is what it held before, and `landed` is set when it has just come
+// down. On the pad it can hold two directions, and slide from one to another;
+// the centre counts only for a finger that landed there.
+unsigned classic_held(const struct classic_layout *l, enum classic_zone zone, int x, int y,
+                      unsigned was, int landed);
+
+// The TouchPad's picture stays as it is however it is held, so the card is
+// drawn turned: by `turn` quarters clockwise. w and h are the picture's own.
+void classic_turn_rect(int turn, int w, int h, const struct classic_rect *in,
+                       struct classic_rect *out);
+void classic_unturn_point(int turn, int w, int h, int *x, int *y);
+void classic_turn_screen(int turn, const uint16_t *src, uint16_t *dst);
+
+// The turn that puts the card upright, or -1 to stay as it is. sensor is what
+// PDL's orientation sensor says. Its "normal" is the device's natural way up,
+// which is not the same for all: `normal` is the turn for it, from
+// classic_normal_turn() and the BUILDNAME in /etc/palm-build-info.
+int classic_turn_for(int sensor, int normal);
+int classic_normal_turn(const char *build);
 
 // Where a Luna call the engine makes goes on webOS 3.x, or NULL for one to drop
 // (or whose payload does not fit). Its alarms name the app to wake,
 // "com.motionapps.app.classic": out is the payload with app_id for that.
 const char *classic_luna(const char *uri, const char *payload, const char *app_id,
                          char *out, size_t cap);
-
-// The button at a point of the card, or BTN_NONE.
-enum classic_button classic_button_at(const struct classic_layout *l, int x, int y);
 
 // A point of the card on the Palm screen, clamped to it. Returns 1 when the
 // point is on the screen itself, 0 when it was clamped.

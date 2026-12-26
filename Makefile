@@ -17,10 +17,10 @@ CFLAGS  := -std=gnu11 -O2 -mcpu=cortex-a8 -mfpu=neon -mfloat-abi=softfp -marm \
 # the engine dlopen()s find each other in engine/lib.
 LDFLAGS := -rdynamic -L$(DEVROOT) -Wl,-rpath-link=$(DEVROOT) -Wl,--hash-style=sysv \
            -Wl,--disable-new-dtags -Wl,-rpath,'$$ORIGIN/engine/lib' -Wl,--allow-shlib-undefined
-LIBS    := -lSDL -lpdl -ldl -lpthread
+LIBS    := -lSDL -lpdl -ldl -lpthread -lm
 
-SRC := src/host.c src/engine.c src/classic_util.c
-HDR := src/engine.h src/classic_util.h
+SRC := src/host.c src/classic_util.c src/update.c src/release.c
+HDR := src/engine.h src/classic_util.h src/update.h src/release.h
 
 APP_ID  := $(shell sed -n 's/.*"id": *"\([^"]*\)".*/\1/p' appinfo.json)
 APP_VER := $(shell sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' appinfo.json)
@@ -36,18 +36,18 @@ $(DEVROOT)/libc.so:
 $(OUT)/engine.o: src/engine.c $(HDR) | $(DEVROOT)/libc.so
 	$(CC) $(CFLAGS) -ffixed-r9 -c -o $@ src/engine.c
 
-$(OUT)/classic: src/host.c src/classic_util.c $(OUT)/engine.o $(HDR) $(DEVROOT)/libc.so
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ src/host.c src/classic_util.c $(OUT)/engine.o $(LIBS)
+$(OUT)/classic: $(SRC) $(OUT)/engine.o $(HDR) $(DEVROOT)/libc.so
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(SRC) $(OUT)/engine.o $(LIBS)
 	@# the TouchPad's glibc is 2.8: nothing newer may be asked for
 	@if $(TC)/bin/arm-linux-gnueabi-readelf -V $@ | grep -oE 'GLIBC_2\.([9]|[1-9][0-9])\b' | sort -u | grep .; then \
 	    echo "$@ needs a glibc newer than the TouchPad's" >&2; rm -f $@; exit 1; fi
 
-$(IPK): $(OUT)/classic appinfo.json assets/icon.png $(wildcard $(ENGINE)/lib/* $(ENGINE)/palmos/rom0/*)
+$(IPK): $(OUT)/classic appinfo.json assets/icon.png LICENSE $(wildcard $(ENGINE)/lib/* $(ENGINE)/palmos/rom0/*)
 	@for f in lib/libMA_PalmosLinuxDal.so palmos/rom0/ROM.bin; do \
 	    test -f $(ENGINE)/$$f || { echo "$(ENGINE)/$$f is missing: git clone https://github.com/webOS-ports/classic-engine $(ENGINE)" >&2; exit 1; }; done
 	rm -rf $(OUT)/ipk $@
 	mkdir -p $(OUT)/ipk/data/usr/palm/applications/$(APP_ID)/engine $(OUT)/ipk/control
-	cp appinfo.json assets/icon.png $(OUT)/ipk/data/usr/palm/applications/$(APP_ID)/
+	cp appinfo.json assets/icon.png LICENSE $(OUT)/ipk/data/usr/palm/applications/$(APP_ID)/
 	cp -r $(ENGINE)/lib $(ENGINE)/palmos $(OUT)/ipk/data/usr/palm/applications/$(APP_ID)/engine/
 	cp $(OUT)/classic $(OUT)/ipk/data/usr/palm/applications/$(APP_ID)/classic
 	printf 'Package: %s\nVersion: %s\nArchitecture: all\nMaintainer: webOS Ports\nDescription: Palm OS applications on the TouchPad\nSection: misc\nPriority: optional\n' \
@@ -62,13 +62,15 @@ install: $(IPK)
 	tools/install.sh $(IPK)
 
 # on the build machine: the scaler and layout code, without SDL or the engine
-test: $(OUT)/test_scale
+test: $(OUT)/test_scale $(OUT)/test_controls $(OUT)/test_release
 	$(OUT)/test_scale
-$(OUT)/test_scale: tests/test_scale.c src/classic_util.c src/classic_util.h
+	$(OUT)/test_controls
+	$(OUT)/test_release
+$(OUT)/test_%: tests/test_%.c src/classic_util.c src/release.c $(HDR)
 	@mkdir -p $(OUT)
-	gcc -O2 -Wall -Wextra -o $@ tests/test_scale.c src/classic_util.c
+	gcc -O2 -Wall -Wextra -o $@ $< src/classic_util.c src/release.c
 
 clean:
-	rm -rf $(OUT)/classic $(OUT)/ipk $(OUT)/*.ipk $(OUT)/test_scale
+	rm -rf $(OUT)/classic $(OUT)/ipk $(OUT)/*.ipk $(OUT)/test_scale $(OUT)/test_controls $(OUT)/test_release
 
 .PHONY: all install clean test

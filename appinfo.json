@@ -1,6 +1,6 @@
 {
     "id": "org.webosports.app.classicrevamped",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "vendor": "webOS Ports",
     "type": "pdk",
     "main": "classic",

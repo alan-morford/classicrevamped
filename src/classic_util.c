@@ -3,6 +3,7 @@
 
 #include "classic_util.h"
 
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -80,17 +81,24 @@ const char *classic_luna(const char *uri, const char *payload, const char *app_i
 
 // ---------------------------------------------------------------- layout
 
-// A card with room below or beside the square screen gets every button, in
-// the arrangement of the Pre's Classic: the four application buttons around
-// a five-way pad. One that is nearly square (a keyboard phone) gets a single
-// column, as its keyboard has the rest.
-#define GRID_COLS 5
-#define GRID_ROWS 3
-static const signed char below_screen[GRID_ROWS][GRID_COLS] = {
-    { BTN_HARD1, BTN_FIND, BTN_UP,     BTN_KEYBOARD, BTN_HARD4 },
-    { BTN_HOME,  BTN_LEFT, BTN_SELECT, BTN_RIGHT,    BTN_MENU  },
-    { BTN_HARD2, BTN_NONE, BTN_DOWN,   BTN_NONE,     BTN_HARD3 },
-};
+#define MIN_CARD 160
+#define MAX_CARD 16384
+
+static struct classic_rect centred(const struct classic_rect *in, int w, int h)
+{
+    return (struct classic_rect){ in->x + (in->w - w) / 2, in->y + (in->h - h) / 2, w, h };
+}
+
+// A cell of a grid, from its edges, so rounding leaves no gaps between cells.
+static struct classic_rect cell(const struct classic_rect *g, int cols, int rows, int c, int r)
+{
+    const int x0 = g->x + g->w * c / cols, x1 = g->x + g->w * (c + 1) / cols;
+    const int y0 = g->y + g->h * r / rows, y1 = g->y + g->h * (r + 1) / rows;
+    return (struct classic_rect){ x0, y0, x1 - x0, y1 - y0 };
+}
+
+// On its side: the screen as large as it can be, and the controls in a column
+// to its right. There is no room for button 4.
 #define SIDE_COLS 3
 #define SIDE_ROWS 5
 static const signed char beside_screen[SIDE_ROWS][SIDE_COLS] = {
@@ -100,27 +108,22 @@ static const signed char beside_screen[SIDE_ROWS][SIDE_COLS] = {
     { BTN_NONE,  BTN_DOWN,     BTN_KEYBOARD },
     { BTN_HARD1, BTN_HARD2,    BTN_HARD3 },
 };
-static const signed char column[] = {
-    BTN_HOME, BTN_MENU, BTN_FIND, BTN_UP, BTN_SELECT, BTN_DOWN,
-};
-#define COLUMN_ROWS ((int)sizeof(column))
 
-#define MIN_CARD 160
-#define MAX_CARD 16384
-
-static void grid(struct classic_layout *l, const signed char *cell, int cols, int rows,
-                 int x, int y, int w, int h)
+static void beside(int w, int h, struct classic_layout *l)
 {
-    for (int r = 0; r < rows; r++)
-        for (int c = 0; c < cols; c++) {
-            const int b = cell[r * cols + c];
-            if (b < 0)
-                continue;
-            // from the cell's edges, so rounding leaves no gaps between cells
-            const int x0 = x + w * c / cols, x1 = x + w * (c + 1) / cols;
-            const int y0 = y + h * r / rows, y1 = y + h * (r + 1) / rows;
-            l->button[b] = (struct classic_rect){ x0, y0, x1 - x0, y1 - y0 };
-        }
+    const int side = h < w * 3 / 4 ? h : w * 3 / 4;
+    const int room = w - side;
+    const int bar = room < h * 3 / 5 ? room : h * 3 / 5;
+    const int left = (room - bar) / 2;
+    const struct classic_rect g = { left + side, 0, bar, h };
+    l->screen = (struct classic_rect){ left, (h - side) / 2, side, side };
+    for (int r = 0; r < SIDE_ROWS; r++)
+        for (int c = 0; c < SIDE_COLS; c++)
+            if (beside_screen[r][c] >= 0)
+                l->button[(int)beside_screen[r][c]] = cell(&g, SIDE_COLS, SIDE_ROWS, c, r);
+    const int y1 = l->button[BTN_UP].y, y2 = l->button[BTN_HARD1].y;
+    l->pad = (struct classic_rect){ g.x, y1, bar, y2 - y1 };
+    l->actions = (struct classic_rect){ g.x, y2, bar, h - y2 };
 }
 
 int classic_layout(int w, int h, struct classic_layout *l)
@@ -128,26 +131,32 @@ int classic_layout(int w, int h, struct classic_layout *l)
     if (!l || w < MIN_CARD || h < MIN_CARD || w > MAX_CARD || h > MAX_CARD)
         return -1;
     memset(l, 0, sizeof(*l));
-    if (h - w >= w * 3 / 10) {                  // upright: buttons below
-        const int room = h - w;
-        const int bar = room < w * 3 / 5 ? room : w * 3 / 5;
-        const int top = (room - bar) / 2;       // a tall card: centred
-        l->screen = (struct classic_rect){ 0, top, w, w };
-        grid(l, &below_screen[0][0], GRID_COLS, GRID_ROWS, 0, top + w, w, bar);
-    } else if (w - h >= h * 3 / 10) {           // on its side: buttons right
-        const int room = w - h;
-        const int bar = room < h * 3 / 5 ? room : h * 3 / 5;
-        const int left = (room - bar) / 2;
-        l->screen = (struct classic_rect){ left, 0, h, h };
-        grid(l, &beside_screen[0][0], SIDE_COLS, SIDE_ROWS, left + h, 0, bar, h);
-    } else {                                    // nearly square: one column
-        int bar = w / 9;
-        if (w - h > bar)
-            bar = w - h;
-        const int side = w - bar < h ? w - bar : h;
-        l->screen = (struct classic_rect){ 0, (h - side) / 2, side, side };
-        grid(l, column, 1, COLUMN_ROWS, side, 0, w - side, h);
+    if (w > h) {
+        beside(w, h, l);
+        return 0;
     }
+    // Upright, for two thumbs: a bar below the screen, with the pad in its
+    // left corner, buttons 1 to 4 in its right one and the others between.
+    const int third = w / 3;
+    const int side = w < h - third ? w : h - third;
+    const int top = h - third;
+    l->screen = (struct classic_rect){ (w - side) / 2, (top - side) / 2, side, side };
+    l->pad = (struct classic_rect){ 0, top, third, third };
+    l->actions = (struct classic_rect){ w - third, top, third, third };
+    const struct classic_rect mid = { (w - third) / 2, top, third, third };
+    const struct classic_rect act = centred(&l->actions, third - third / 12, third - third / 12);
+    l->button[BTN_UP] = cell(&l->pad, 3, 3, 1, 0);
+    l->button[BTN_LEFT] = cell(&l->pad, 3, 3, 0, 1);
+    l->button[BTN_SELECT] = cell(&l->pad, 3, 3, 1, 1);
+    l->button[BTN_RIGHT] = cell(&l->pad, 3, 3, 2, 1);
+    l->button[BTN_DOWN] = cell(&l->pad, 3, 3, 1, 2);
+    for (int i = 0; i < 4; i++)
+        l->button[BTN_HARD1 + i] = cell(&act, 2, 2, i % 2, i / 2);
+    // clear of the thumbs: Home by mistake would leave the game
+    const struct classic_rect in = centred(&mid, mid.w * 3 / 4, mid.h * 3 / 4);
+    static const signed char others[] = { BTN_HOME, BTN_MENU, BTN_FIND, BTN_KEYBOARD };
+    for (int i = 0; i < 4; i++)
+        l->button[(int)others[i]] = cell(&in, 2, 2, i % 2, i / 2);
     return 0;
 }
 
@@ -156,12 +165,119 @@ static int inside(const struct classic_rect *r, int x, int y)
     return x >= r->x && y >= r->y && x < r->x + r->w && y < r->y + r->h;
 }
 
-enum classic_button classic_button_at(const struct classic_layout *l, int x, int y)
+enum classic_zone classic_zone_at(const struct classic_layout *l, int x, int y)
 {
-    for (int b = 0; b < BTN_COUNT; b++)
+    if (inside(&l->screen, x, y))
+        return ZONE_PEN;
+    // before the pad: on its side the keyboard's button is in the pad's corner
+    for (int b = BTN_HOME; b <= BTN_KEYBOARD; b++)
         if (inside(&l->button[b], x, y))
-            return (enum classic_button)b;
-    return BTN_NONE;
+            return ZONE_BUTTON;
+    if (inside(&l->pad, x, y))
+        return ZONE_PAD;
+    if (inside(&l->actions, x, y))
+        return ZONE_ACTIONS;
+    return ZONE_NONE;
+}
+
+unsigned classic_held(const struct classic_layout *l, enum classic_zone zone, int x, int y,
+                      unsigned was, int landed)
+{
+    if (zone == ZONE_PAD) {
+        const struct classic_rect *c = &l->button[BTN_SELECT];
+        const int dx = x - (c->x + c->w / 2), dy = y - (c->y + c->h / 2);
+        // in keys, not pixels: on its side they are taller than they are wide
+        const float ax = (float)abs(dx) / c->w, ay = (float)abs(dy) / c->h;
+        if (ax * ax + ay * ay < 0.25f)
+            return landed ? BTN_BIT(BTN_SELECT) : was & BTN_BIT(BTN_SELECT);
+        // a direction counts until the other is twice as far: straight ones
+        // are the wider, so a thumb a little off its mark presses one alone
+        unsigned held = 0;
+        if (ax * 2 > ay)
+            held |= BTN_BIT(dx < 0 ? BTN_LEFT : BTN_RIGHT);
+        if (ay * 2 > ax)
+            held |= BTN_BIT(dy < 0 ? BTN_UP : BTN_DOWN);
+        return held;
+    }
+    if (zone == ZONE_ACTIONS) {
+        int best = BTN_HARD1, least = INT_MAX;      // the nearest one shown
+        for (int b = BTN_HARD1; b <= BTN_HARD4; b++) {
+            const struct classic_rect *r = &l->button[b];
+            const int far = abs(x - (r->x + r->w / 2)) + abs(y - (r->y + r->h / 2));
+            if (r->w > 0 && far < least) {
+                least = far;
+                best = b;
+            }
+        }
+        return BTN_BIT(best);
+    }
+    if (zone == ZONE_BUTTON) {
+        if (!landed)
+            return was;
+        for (int b = 0; b < BTN_COUNT; b++)
+            if (inside(&l->button[b], x, y))
+                return BTN_BIT(b);
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------- turning
+
+void classic_turn_rect(int turn, int w, int h, const struct classic_rect *in,
+                       struct classic_rect *out)
+{
+    const struct classic_rect r = *in;
+    switch (turn & 3) {
+    case 0: *out = r; break;
+    case 1: *out = (struct classic_rect){ w - r.y - r.h, r.x, r.h, r.w }; break;
+    case 2: *out = (struct classic_rect){ w - r.x - r.w, h - r.y - r.h, r.w, r.h }; break;
+    case 3: *out = (struct classic_rect){ r.y, h - r.x - r.w, r.h, r.w }; break;
+    }
+}
+
+void classic_unturn_point(int turn, int w, int h, int *x, int *y)
+{
+    const int px = *x, py = *y;
+    switch (turn & 3) {
+    case 0: break;
+    case 1: *x = py;         *y = w - 1 - px; break;
+    case 2: *x = w - 1 - px; *y = h - 1 - py; break;
+    case 3: *x = h - 1 - py; *y = px;         break;
+    }
+}
+
+void classic_turn_screen(int turn, const uint16_t *src, uint16_t *dst)
+{
+    // where the first pixel goes, and the steps to the next one and next row
+    int at = 0, right = 1, down = PALM_W;
+    switch (turn & 3) {
+    case 0: memcpy(dst, src, PALM_FB_BYTES); return;
+    case 1: at = PALM_W - 1;                right = PALM_W;  down = -1;      break;
+    case 2: at = PALM_W * PALM_H - 1;       right = -1;      down = -PALM_W; break;
+    case 3: at = PALM_W * (PALM_H - 1);     right = -PALM_W; down = 1;       break;
+    }
+    for (int y = 0; y < PALM_H; y++, at += down)
+        for (int x = 0, to = at; x < PALM_W; x++, to += right)
+            dst[to] = *src++;
+}
+
+int classic_normal_turn(const char *build)
+{
+    // Both tablets' pictures are landscape. The TouchPad's (Topaz) natural way
+    // up is portrait, a quarter off its picture; the TouchPad Go's (Opal) is
+    // landscape. As vitayt found, on both.
+    return strstr(build, "Topaz") ? 1 : 0;
+}
+
+int classic_turn_for(int sensor, int normal)
+{
+    switch (sensor) {                       // PDL_SENSOR_ORIENTATION_...
+    case 3:  return normal & 3;             // NORMAL
+    case 5:  return (normal + 1) & 3;       // LEFT_SIDE_DOWN
+    case 4:  return (normal + 2) & 3;       // UP_SIDE_DOWN
+    case 6:  return (normal + 3) & 3;       // RIGHT_SIDE_DOWN
+    default: return -1;                     // lying flat, or not known
+    }
 }
 
 static int to_palm(int v, int origin, int size, int palm)
