@@ -120,6 +120,12 @@ static void turning(void)
 
 int main(void)
 {
+    // Palm OS's own, for 2026-12-26 18:30:05 UTC
+    if (classic_alarm("{\"wakeup\" : true, \"key\" : \"x.alm.1\", \"at\" : \"12/26/2026 18:30:05\"}") != 1798309805 ||
+        classic_alarm("{\"key\" : \"x\"}") != 0) {
+        puts("classic_alarm");
+        return 1;
+    }
     layout(1024, 768, 768);
     layout(768, 1024, 768);
     on_side();

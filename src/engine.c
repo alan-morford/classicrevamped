@@ -39,6 +39,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/ioctl.h>
 #include <sys/ipc.h>
 #include <sys/mman.h>
@@ -597,6 +598,12 @@ EXPORT int LSCall(void *handle, const char *uri, const char *payload, void *call
     if (!c)
         return 0;
     c->uri = uri ? classic_luna(uri, payload, eng.app_id, c->payload, sizeof(c->payload)) : NULL;
+    if (c->uri && strstr(c->uri, "timeout/set")) {
+        // the soonest: the host lets Palm OS run then
+        const time_t due = classic_alarm(c->payload), next = eng.shared->alarm;
+        if (due && (next < time(NULL) || due < next))
+            eng.shared->alarm = due;
+    }
     if (!c->uri) {
         free(c);
         return 1;
@@ -635,6 +642,16 @@ static void crashed(int sig, siginfo_t *si, void *context)
     raise(sig);
 }
 
+// Should the host be killed, SIGUSR1 has Palm OS end by itself. While it is
+// stopped it would never see that one, and stay for good.
+static void pausing(int sig)
+{
+    (void)sig;
+    const int saved = errno;
+    prctl(PR_SET_PDEATHSIG, eng.shared->paused ? SIGKILL : SIGUSR1);
+    errno = saved;
+}
+
 int classic_engine_run(const struct classic_dirs *dirs, struct classic_shared *shared, const char *app_id)
 {
     // what PalmClassic was linked against, in an order in which each finds
@@ -653,6 +670,10 @@ int classic_engine_run(const struct classic_dirs *dirs, struct classic_shared *s
     sigaction(SIGSEGV, &sa, NULL);
     sigaction(SIGBUS, &sa, NULL);
     sigaction(SIGILL, &sa, NULL);
+    struct sigaction ps = { 0 };
+    ps.sa_handler = pausing;
+    ps.sa_flags = SA_RESTART;
+    sigaction(CLASSIC_PAUSE_SIGNAL, &ps, NULL);
     int (*parts_main)(int, void *) = NULL;
     for (size_t i = 0; i < sizeof(libs) / sizeof(libs[0]); i++) {
         void *h = dlopen(libs[i], RTLD_LAZY | RTLD_GLOBAL);

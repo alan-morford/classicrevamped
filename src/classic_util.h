@@ -3,6 +3,7 @@
 #ifndef CLASSIC_UTIL_H
 #define CLASSIC_UTIL_H
 
+#include <time.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -79,6 +80,10 @@ int classic_normal_turn(const char *build);
 // "com.motionapps.app.classic": out is the payload with app_id for that.
 const char *classic_luna(const char *uri, const char *payload, const char *app_id,
                          char *out, size_t cap);
+
+// When the alarm in a timeout/set payload is due ("at", in UTC); 0 if it has
+// none.
+time_t classic_alarm(const char *payload);
 
 // A point of the card on the Palm screen, clamped to it. Returns 1 when the
 // point is on the screen itself, 0 when it was clamped.

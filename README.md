@@ -38,7 +38,8 @@ whole TouchPad screen, with sound and a set of on-screen hardware buttons.
 - **Updates itself.** When a new version is released here, the app shows what's
   new and hands it to Preware to install.
 - **Sleeps like any app.** Leave it untouched and the screen turns off after the
-  time set in webOS. Your Palm OS app is still open when you wake it.
+  time set in webOS. Palm OS pauses, sound included, and your app or game goes
+  on where it was when you wake it.
 - **Light on the battery.** When the Palm screen is idle the app uses only a
   few percent of the CPU: it only redraws the parts of the screen that change.
 

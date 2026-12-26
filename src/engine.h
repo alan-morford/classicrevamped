@@ -18,7 +18,13 @@
 struct classic_shared {
     uint16_t fb[PALM_W * PALM_H];
     volatile int in_launcher;   // the launcher is the application in front
+    volatile time_t alarm;      // when Palm OS's next alarm is due, or 0
+    volatile int paused;        // the host is about to stop the engine
 };
+
+// To the engine's main thread, after a change of `paused`. Harmless when it is
+// not handled yet.
+#define CLASSIC_PAUSE_SIGNAL SIGURG
 
 // Run Palm OS in the calling process, with its screen in `shared`. Returns only when it could not be started.
 int classic_engine_run(const struct classic_dirs *dirs, struct classic_shared *shared, const char *app_id);

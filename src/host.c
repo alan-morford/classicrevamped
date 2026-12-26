@@ -31,6 +31,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/syscall.h>
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
@@ -52,11 +53,12 @@ enum { CTRL_CHR = 1, CTRL_PEN_DOWN = 2, CTRL_PEN_UP = 3, CTRL_PEN_MOVE = 4 };
 #define REPEAT_MS 100           // a button held down
 #define SENSE_MS  250           // between looks at which way up we are
 #define AWAY_MS   1500          // out of front this long: put away, so save
+#define ALARM_MS  60000         // Palm OS runs this long for an alarm
 #define CLOSE_MS  2500          // after Preware was opened, to be replaced
 #define FINGERS   10
 
 // SDL_USEREVENT codes
-enum { EV_FRAME = 1, EV_REPEAT = 2, EV_SENSE = 3, EV_AWAY = 4, EV_CLOSE = 5 };
+enum { EV_FRAME = 1, EV_REPEAT = 2, EV_SENSE = 3, EV_AWAY = 4, EV_CLOSE = 5, EV_SCREEN = 6, EV_ALARM = 7 };
 
 struct finger {
     enum classic_zone zone;     // where it landed; ZONE_NONE: not down
@@ -90,6 +92,7 @@ static struct {
     int turn, next_turn;        // quarters clockwise: drawn, and last sensed
     int normal_turn;            // the turn for the sensor's "normal"
     atomic_int active;          // the card is in front
+    atomic_int paused;          // Palm OS is stopped: the screen is off
     atomic_int turn_locked;     // the owner locked the TouchPad's rotation
 } host;
 
@@ -309,10 +312,31 @@ static void save(void)
     host.touched = 0;
 }
 
+// Palm OS stands still while the screen is off, as it did on a Palm: no game
+// plays on, or sounds, unseen.
+static void pause_engine(int on)
+{
+    if (atomic_load(&host.paused) == on || host.child <= 0)
+        return;
+    atomic_store(&host.paused, on);
+    host.shared->paused = on;
+    if (on && host.shared->alarm <= time(NULL))
+        host.shared->alarm = 0;             // it went off while Palm OS ran
+    if (!on)
+        kill(host.child, SIGCONT);
+    syscall(SYS_tgkill, host.child, host.child, CLASSIC_PAUSE_SIGNAL);
+    if (on) {
+        SDL_Delay(20);                      // for the engine to take it
+        kill(host.child, SIGSTOP);
+    }
+    fprintf(stderr, "classic: Palm OS %s\n", on ? "paused" : "goes on");
+}
+
 static void stop_engine(void)
 {
     if (engine_gone(WNOHANG))
         return;
+    pause_engine(0);
     save();
     int64_t seen = last_write();
     for (int still = 0, waited = 0; still < 500 && waited < 2500; still += 50, waited += 50) {
@@ -371,6 +395,11 @@ static int watch_engine(void *unused)
         if (active && SDL_GetTicks() - sensed >= SENSE_MS) {
             sensed = SDL_GetTicks();
             push_user(EV_SENSE);
+        }
+        const time_t alarm = host.shared->alarm;
+        if (alarm && atomic_load(&host.paused) && time(NULL) >= alarm) {
+            host.shared->alarm = 0;
+            push_user(EV_ALARM);
         }
         if (n > 0 && p[2].revents) {
             // closed from outside: the main loop saves and stops Palm OS
@@ -637,6 +666,15 @@ static void sense(void)
 }
 
 static atomic_int screen_dark;   // dimmed or off
+static atomic_int screen_off;
+
+static Uint32 screen_tick(Uint32 interval, void *unused)
+{
+    (void)interval;
+    (void)unused;
+    push_user(EV_SCREEN);
+    return 0;
+}
 
 static Uint32 away_tick(Uint32 interval, void *unused)
 {
@@ -671,6 +709,9 @@ static PDL_bool on_display(PDL_ServiceParameters *p, void *unused)
     else if (strcmp(event, "displayOff") == 0 || strcmp(event, "displayDimmed") == 0 ||
              strcmp(state, "off") == 0 || strcmp(state, "dimmed") == 0)
         atomic_store(&screen_dark, 1);
+    // only when it goes off, not when we find it so: an alarm starts us then
+    atomic_store(&screen_off, strcmp(event, "displayOff") == 0);
+    push_user(EV_SCREEN);
     return PDL_TRUE;
 }
 
@@ -1005,6 +1046,16 @@ int main(int argc, char **argv)
                 offer_update();
             } else if (e.user.code == EV_CLOSE)
                 running = 0;
+            else if (e.user.code == EV_SCREEN) {
+                // lit again, it waits for the card: the lock screen is first
+                if (atomic_load(&screen_off))
+                    pause_engine(1);
+                else if (atomic_load(&host.active))
+                    pause_engine(0);
+            } else if (e.user.code == EV_ALARM) {
+                pause_engine(0);
+                SDL_AddTimer(ALARM_MS, screen_tick, NULL);
+            }
             else if (e.user.code == EV_AWAY && !atomic_load(&host.active) &&
                      !atomic_load(&screen_dark)) {
                 // so that it stays down when we come back
@@ -1018,6 +1069,8 @@ int main(int argc, char **argv)
         case SDL_ACTIVEEVENT:
             if (!e.active.gain)
                 lift_all();
+            else
+                pause_engine(0);
             set_active(e.active.gain);
             // webOS brings back the keyboard it last had for us, even one the
             // owner has closed since

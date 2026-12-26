@@ -55,6 +55,11 @@ many, and then nothing times out until webOS restarts. Being put away and the
 screen going off look the same to SDL, so the card also follows
 `palm://com.palm.display/status`: only the first leaves the Palm application.
 
+While the screen is off the engine is stopped (`SIGSTOP`), or a game would play
+and sound on. It goes on when the card is back in front, when it is closed, and
+for a minute when a Palm alarm is due: `engine.c` notes the time as the alarm is
+set.
+
 Ported from [pdk-luneos](https://github.com/webOS-ports/pdk-luneos)'s
 `src/classic` (branch `herrie/classic`), Apache-2.0 (`LICENSE`). The
 engine comes from [classic-engine](https://github.com/webOS-ports/classic-engine).

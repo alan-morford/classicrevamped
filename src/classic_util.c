@@ -1,6 +1,7 @@
 // Paths, layout, keys, text and scaling for the Palm OS host. No SDL, no
 // engine: tests/test_classic_util.c runs all of it on the build host.
 
+#define _GNU_SOURCE
 #include "classic_util.h"
 
 #include <limits.h>
@@ -43,6 +44,20 @@ const char *classic_path(const struct classic_dirs *d, const char *path, char *o
 }
 
 // ---------------------------------------------------------------- Luna calls
+
+time_t classic_alarm(const char *payload)
+{
+    struct tm t;
+    memset(&t, 0, sizeof(t));
+    const char *at = strstr(payload, "\"at\"");
+    if (!at || sscanf(at + 4, " : \"%d/%d/%d %d:%d:%d", &t.tm_mon, &t.tm_mday, &t.tm_year, &t.tm_hour,
+                      &t.tm_min, &t.tm_sec) != 6)
+        return 0;
+    t.tm_mon--;
+    t.tm_year -= 1900;
+    const time_t due = timegm(&t);
+    return due > 0 ? due : 0;
+}
 
 const char *classic_luna(const char *uri, const char *payload, const char *app_id,
                          char *out, size_t cap)
