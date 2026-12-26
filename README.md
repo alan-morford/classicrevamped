@@ -51,8 +51,8 @@ whole TouchPad screen, with sound and a set of on-screen hardware buttons.
 
 ## Requirements
 
-- An HP TouchPad running webOS 3.x. It was tested on the community's webOS CE
-  3.2.0. Turning on the TouchPad Go is built in but not tested yet.
+- An HP TouchPad or TouchPad Go running webOS 3.x. It was tested on the
+  community's webOS CE: 3.2.0 on the TouchPad and 3.3.0 on the Go.
 - About 11 MB free for the app, plus a few MB on the USB drive for Palm OS's
   storage.
 
@@ -137,8 +137,8 @@ an empty file named `no-update-check` in the `palmos` folder on the USB drive.
 
 ## Known limitations
 
-- Not yet tested: the TouchPad Go, typing on a Bluetooth keyboard, and Palm OS
-  alarms while the app is closed.
+- Not yet tested: typing on a Bluetooth keyboard, and Palm OS alarms while the
+  app is closed.
 - HotSync and Palm OS's networking have not been tried.
 
 ## Credits
